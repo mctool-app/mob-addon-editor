@@ -2566,15 +2566,305 @@ if (CONFIG.minions.enabled && CONFIG.minions.spawnCount > 0) {
     const bpVer = bp.header && Array.isArray(bp.header.version) ? bp.header.version : [1, 0, 0];
     const rpVer = rp.header && Array.isArray(rp.header.version) ? rp.header.version : [1, 0, 0];
 
-    $('expBpName').value = (bp.header && bp.header.name) || '';
-    $('expBpDesc').value = (bp.header && bp.header.description) || '';
-    $('expBpVer0').value = bpVer[0] ?? 1;
-    $('expBpVer1').value = bpVer[1] ?? 0;
-    $('expBpVer2').value = bpVer[2] ?? 0;
-    $('expBpUuid').value = (bp.header && bp.header.uuid) || ZipIO.uuidv4();
+    const setVal = (id, v) => { const el = $(id); if (el) el.value = v; };
+
+    setVal('expBpName', (bp.header && bp.header.name) || '');
+    setVal('expBpDesc', (bp.header && bp.header.description) || '');
+    setVal('expBpVer0', bpVer[0] ?? 1);
+    setVal('expBpVer1', bpVer[1] ?? 0);
+    setVal('expBpVer2', bpVer[2] ?? 0);
+    setVal('expBpUuid', (bp.header && bp.header.uuid) || ZipIO.uuidv4());
     const dataMod = (bp.modules || []).find((m) => m.type === 'data') || (bp.modules && bp.modules[0]);
-    $('expBpModUuid').value = (dataMod && dataMod.uuid) || ZipIO.uuidv4();
+    setVal('expBpModUuid', (dataMod && dataMod.uuid) || ZipIO.uuidv4());
 
     const scriptMod = (bp.modules || []).find((m) => m.type === 'script');
     const serverDep = (bp.dependencies || []).find((d) => d.module_name === '@minecraft/server');
-  })();
+    if (scriptMod) {
+      state.scriptModUuid = scriptMod.uuid || state.scriptModUuid || ZipIO.uuidv4();
+      setVal('expScriptModUuid', state.scriptModUuid);
+    }
+    if (serverDep && serverDep.version) {
+      state.scriptServerDepVer = serverDep.version;
+      setVal('expServerDepVer', serverDep.version);
+    }
+
+    setVal('expRpName', (rp.header && rp.header.name) || '');
+    setVal('expRpDesc', (rp.header && rp.header.description) || '');
+    setVal('expRpVer0', rpVer[0] ?? 1);
+    setVal('expRpVer1', rpVer[1] ?? 0);
+    setVal('expRpVer2', rpVer[2] ?? 0);
+    setVal('expRpUuid', (rp.header && rp.header.uuid) || ZipIO.uuidv4());
+    const resMod = (rp.modules || []).find((m) => m.type === 'resources') || (rp.modules && rp.modules[0]);
+    setVal('expRpModUuid', (resMod && resMod.uuid) || ZipIO.uuidv4());
+
+    const modal = $('exportModal');
+    if (modal) modal.classList.remove('hidden');
+  }
+
+  function closeExportModal() {
+    const modal = $('exportModal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  async function performExport() {
+    if (!state.loaded) return;
+    const getVal = (id, fallback = '') => { const el = $(id); return el ? el.value.trim() : fallback; };
+    const getInt = (id, fallback = 0) => { const el = $(id); const n = Math.floor(Number(el ? el.value : fallback)); return Number.isFinite(n) && n >= 0 ? n : fallback; };
+
+    const bpName = getVal('expBpName');
+    const bpDesc = getVal('expBpDesc');
+    const bpVer = [getInt('expBpVer0', 1), getInt('expBpVer1', 0), getInt('expBpVer2', 0)];
+    const bpUuid = getVal('expBpUuid');
+    const bpModUuid = getVal('expBpModUuid');
+
+    const rpName = getVal('expRpName');
+    const rpDesc = getVal('expRpDesc');
+    const rpVer = [getInt('expRpVer0', 1), getInt('expRpVer1', 0), getInt('expRpVer2', 0)];
+    const rpUuid = getVal('expRpUuid');
+    const rpModUuid = getVal('expRpModUuid');
+
+    for (const [label, u] of [
+      ['BP Header UUID', bpUuid],
+      ['BP Module UUID', bpModUuid],
+      ['RP Header UUID', rpUuid],
+      ['RP Module UUID', rpModUuid]
+    ]) {
+      if (u && !UUID_RE.test(u)) {
+        alert(`${label} の形式が正しくありません。`);
+        return;
+      }
+    }
+
+    const bp = getJson(state.bpManifestPath);
+    const rp = getJson(state.rpManifestPath);
+
+    bp.header = bp.header || {};
+    if (bpName) bp.header.name = bpName;
+    bp.header.description = bpDesc;
+    bp.header.version = bpVer;
+    if (bpUuid) bp.header.uuid = bpUuid;
+    bp.modules = Array.isArray(bp.modules) ? bp.modules : [];
+    const dataMod = bp.modules.find((m) => m.type === 'data') || bp.modules[0];
+    if (dataMod) {
+      if (bpModUuid) dataMod.uuid = bpModUuid;
+      dataMod.version = cloneJson(bpVer);
+    }
+
+    rp.header = rp.header || {};
+    if (rpName) rp.header.name = rpName;
+    rp.header.description = rpDesc;
+    rp.header.version = rpVer;
+    if (rpUuid) rp.header.uuid = rpUuid;
+    rp.modules = Array.isArray(rp.modules) ? rp.modules : [];
+    const resMod = rp.modules.find((m) => m.type === 'resources') || rp.modules[0];
+    if (resMod) {
+      if (rpModUuid) resMod.uuid = rpModUuid;
+      resMod.version = cloneJson(rpVer);
+    }
+
+    // BP → RP の依存関係を同期
+    bp.dependencies = Array.isArray(bp.dependencies) ? bp.dependencies : [];
+    const rpDep = bp.dependencies.find((d) => d.uuid && !d.module_name);
+    if (rpDep) {
+      if (rpUuid) rpDep.uuid = rpUuid;
+      rpDep.version = cloneJson(rpVer);
+    } else if (rpUuid) {
+      bp.dependencies.push({ uuid: rpUuid, version: cloneJson(rpVer) });
+    }
+
+    // Script API モジュールがある場合はバージョンも同期
+    const scriptMod = bp.modules.find((m) => m.type === 'script');
+    if (scriptMod) {
+      const sUuid = getVal('expScriptModUuid', state.scriptModUuid);
+      if (sUuid && UUID_RE.test(sUuid)) scriptMod.uuid = sUuid;
+      scriptMod.version = cloneJson(bpVer);
+    }
+
+    setFileText(state.bpManifestPath, formatJson(bp), { focusTab: false });
+    setFileText(state.rpManifestPath, formatJson(rp), { focusTab: false });
+
+    const outEntries = new Map();
+    for (const [path, entry] of state.vfs.entries()) {
+      if (entry.type === 'text') outEntries.set(path, encoder.encode(entry.text));
+      else if (entry.bytes) outEntries.set(path, entry.bytes);
+    }
+
+    const baseFile = (state.entityShortName || 'custom_addon').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fileName = `${baseFile}.mcaddon`;
+
+    try {
+      let blob;
+      if (typeof ZipIO.writeZip === 'function') {
+        blob = await ZipIO.writeZip(outEntries);
+      } else if (typeof ZipIO.createZip === 'function') {
+        blob = await ZipIO.createZip(outEntries);
+      } else if (typeof ZipIO.buildZip === 'function') {
+        blob = await ZipIO.buildZip(outEntries);
+      } else {
+        throw new Error('ZipIO に書き出し用メソッドが見つかりませんでした。');
+      }
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+
+      closeExportModal();
+    } catch (err) {
+      alert('書き出しエラー: ' + err.message);
+    }
+  }
+
+  async function readZipFile(file) {
+    try {
+      const buf = await file.arrayBuffer();
+      let entries;
+      if (typeof ZipIO.readZip === 'function') entries = await ZipIO.readZip(buf);
+      else if (typeof ZipIO.parseZip === 'function') entries = await ZipIO.parseZip(buf);
+      else throw new Error('ZipIO の読み込みメソッドが見つかりませんでした。');
+      await handleIncomingEntries(entries, file.name);
+    } catch (err) {
+      alert('ZIP読み込みエラー: ' + err.message);
+    }
+  }
+
+  async function readFolderFiles(fileList) {
+    const entries = new Map();
+    for (const f of fileList) {
+      const rel = (f.webkitRelativePath || f.name).replace(/\\/g, '/');
+      entries.set(rel, new Uint8Array(await f.arrayBuffer()));
+    }
+    if (entries.size > 0) {
+      const firstRoot = Array.from(entries.keys())[0].split('/')[0] || 'folder';
+      await handleIncomingEntries(entries, firstRoot);
+    }
+  }
+
+  function bindClick(id, fn) {
+    const el = $(id);
+    if (el) el.addEventListener('click', fn);
+  }
+
+  function init() {
+    // ゾンビ・スケルトンのアイコンをセット
+    if (window.MOB_ICONS) {
+      const zImg = $('iconZombie') || $('pickZombieIcon');
+      const sImg = $('iconSkeleton') || $('pickSkeletonIcon');
+      if (zImg && window.MOB_ICONS.zombie) zImg.src = window.MOB_ICONS.zombie;
+      if (sImg && window.MOB_ICONS.skeleton) sImg.src = window.MOB_ICONS.skeleton;
+
+      document.querySelectorAll('img[data-mob-icon="zombie"]').forEach((img) => {
+        img.src = window.MOB_ICONS.zombie;
+      });
+      document.querySelectorAll('img[data-mob-icon="skeleton"]').forEach((img) => {
+        img.src = window.MOB_ICONS.skeleton;
+      });
+    }
+
+    // 3D ビューア初期化（存在する場合）
+    const canvas = $('viewerCanvas') || $('mobCanvas');
+    if (canvas && typeof MobViewer === 'function') {
+      try {
+        viewer = new MobViewer(canvas);
+      } catch (_) {}
+    }
+
+    // ファイルを開く（ZIP / mcaddon）
+    const zipInput = $('zipInput') || $('fileInputZip');
+    bindClick('btnOpenZip', () => zipInput && zipInput.click());
+    bindClick('btnWelcomeZip', () => zipInput && zipInput.click());
+    if (zipInput) {
+      zipInput.addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (f) readZipFile(f);
+        e.target.value = '';
+      });
+    }
+
+    // フォルダを開く
+    const folderInput = $('folderInput') || $('fileInputFolder');
+    bindClick('btnOpenFolder', () => folderInput && folderInput.click());
+    bindClick('btnWelcomeFolder', () => folderInput && folderInput.click());
+    if (folderInput) {
+      folderInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length) readFolderFiles(e.target.files);
+        e.target.value = '';
+      });
+    }
+
+    // モブ種別選択モーダル
+    bindClick('btnPickZombie', () => finalizeLoad('zombie'));
+    bindClick('btnPickSkeleton', () => finalizeLoad('skeleton'));
+    bindClick('btnCancelPick', () => {
+      const m = $('mobPickerModal');
+      if (m) m.classList.add('hidden');
+    });
+
+    // エディタ手入力トグル
+    bindClick('btnToggleEdit', () => {
+      const entry = state.activePath ? state.vfs.get(state.activePath) : null;
+      if (!entry || entry.type !== 'text') return;
+      state.editMode = !state.editMode;
+      renderEditor();
+    });
+
+    // 手入力イベントとスクロール同期
+    const ta = $('editorTextarea');
+    const hl = $('editorHighlightLayer');
+    const gt = $('editorGutter');
+    if (ta) {
+      ta.addEventListener('input', handleManualInput);
+      ta.addEventListener('scroll', () => {
+        if (hl) {
+          hl.scrollTop = ta.scrollTop;
+          hl.scrollLeft = ta.scrollLeft;
+        }
+        if (gt) gt.scrollTop = ta.scrollTop;
+      });
+    }
+
+    // 画像ズームボタン
+    document.querySelectorAll('.img-zoom-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.imgZoom = Number(btn.dataset.zoom) || 4;
+        applyImageZoom();
+      });
+    });
+
+    // 書き出しモーダル
+    bindClick('btnExport', openExportModal);
+    bindClick('btnCancelExport', closeExportModal);
+    bindClick('btnCloseExport', closeExportModal);
+    bindClick('btnDoExport', performExport);
+
+    // UUID 再生成ボタン
+    document.querySelectorAll('[data-regen-uuid]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = $(btn.dataset.regenUuid);
+        if (target) target.value = ZipIO.uuidv4();
+      });
+    });
+
+    // ドラッグ＆ドロップ読込
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f && /\.(zip|mcaddon|mcpack)$/i.test(f.name)) readZipFile(f);
+    });
+
+    updateEditModeUI();
+    renderParameterPanel();
+    updateStatusBar();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
