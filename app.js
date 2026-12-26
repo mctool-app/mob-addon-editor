@@ -2577,4 +2577,4 @@ if (CONFIG.minions.enabled && CONFIG.minions.spawnCount > 0) {
 
     const scriptMod = (bp.modules || []).find((m) => m.type === 'script');
     const serverDep = (bp.dependencies || []).find((d) => d.module_name === '@minecraft/server');
-  }
+  })();
