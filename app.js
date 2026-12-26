@@ -32,6 +32,86 @@
     }
   };
 
+  const MIN_SCRIPT_ENGINE_VERSION = [1, 21, 40];
+  const DEFAULT_SERVER_DEP_VERSION = '1.15.0';
+  const SCRIPT_CONFIG_START = '// @mc-addon-editor:config-start';
+  const SCRIPT_CONFIG_END = '// @mc-addon-editor:config-end';
+
+  const DEFAULT_LEAP_ZOMBIE = { priority: 2, yd: 0.4, must_be_on_ground: true };
+  const DEFAULT_LEAP_SKELETON = { priority: 0, yd: 0.4, must_be_on_ground: true };
+
+  const PARTICLE_PRESETS = [
+    { id: 'minecraft:basic_flame_particle', label: '炎' },
+    { id: 'minecraft:blue_flame_particle', label: '青い炎（ソウル）' },
+    { id: 'minecraft:soul_particle', label: 'ソウル' },
+    { id: 'minecraft:basic_smoke_particle', label: '煙' },
+    { id: 'minecraft:lava_particle', label: '溶岩の火花' },
+    { id: 'minecraft:totem_particle', label: 'トーテムの光' },
+    { id: 'minecraft:endrod', label: 'エンドロッドの光' },
+    { id: 'minecraft:heart_particle', label: 'ハート' },
+    { id: 'minecraft:villager_angry', label: '怒りマーク' },
+    { id: 'minecraft:villager_happy', label: 'キラキラ（緑）' },
+    { id: 'minecraft:obsidian_glow_dust_particle', label: '紫のしずく' },
+    { id: 'minecraft:enchanting_table_particle', label: 'エンチャント文字' },
+    { id: 'minecraft:dragon_breath_trail', label: 'ドラゴンの息' }
+  ];
+
+  function getMinionPresets(mobType, entityId) {
+    const base = mobType === 'skeleton'
+      ? [
+          { id: 'minecraft:skeleton', label: 'スケルトン（標準）' },
+          { id: 'minecraft:stray', label: 'ストレイ' },
+          { id: 'minecraft:bogged', label: 'ボグド' },
+          { id: 'minecraft:wither_skeleton', label: 'ウィザースケルトン' },
+          { id: 'minecraft:zombie', label: 'ゾンビ' }
+        ]
+      : [
+          { id: 'minecraft:zombie', label: 'ゾンビ（標準）' },
+          { id: 'minecraft:husk', label: 'ハスク' },
+          { id: 'minecraft:drowned', label: 'ドラウンド' },
+          { id: 'minecraft:zombie_villager', label: '村人ゾンビ' },
+          { id: 'minecraft:skeleton', label: 'スケルトン' }
+        ];
+    if (entityId) {
+      base.splice(1, 0, { id: entityId, label: `このカスタムモブ自身 (${entityId})` });
+    }
+    return base;
+  }
+
+  function defaultScriptConfig(mobType, entityId) {
+    return {
+      entityId: entityId || '',
+      aura: {
+        enabled: false,
+        particleId: 'minecraft:basic_flame_particle',
+        intervalTicks: 5,
+        count: 3,
+        radius: 0.8
+      },
+      minions: {
+        enabled: false,
+        thresholdPercent: 20,
+        spawnCount: 3,
+        entityId: mobType === 'skeleton' ? 'minecraft:skeleton' : 'minecraft:zombie',
+        killWithBoss: true
+      }
+    };
+  }
+
+  function compareVersion(a, b) {
+    for (let i = 0; i < 3; i++) {
+      const x = Number((a && a[i]) || 0);
+      const y = Number((b && b[i]) || 0);
+      if (x !== y) return x - y;
+    }
+    return 0;
+  }
+
+  function safeNum(val, fallback) {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   const TARGET_PRESETS = [
     { id: 'player', label: 'プレイヤー' },
     { id: 'villager', label: '村人' },
@@ -152,6 +232,15 @@
     backupFleeSun: null,
     backupDrownedCompSensor: null,
     backupDrownedGroupSensor: null,
+    backupBoss: null,
+    backupLeap: null,
+    scriptPath: '',
+    scriptManaged: false,
+    scriptModUuid: '',
+    scriptServerDepVer: DEFAULT_SERVER_DEP_VERSION,
+    scriptManifestAdded: false,
+    origMinEngineVersion: null,
+    scriptConfig: null,
     lootRows: []
   };
 
@@ -290,15 +379,48 @@
     return `<span class="tok-key">${escapeHtml(k)}</span><span class="tok-punct">=</span><span class="tok-str">${escapeHtml(v)}</span>`;
   }
 
+  const JS_TOKEN_RE = /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b(?:import|from|export|const|let|var|function|return|if|else|for|of|in|try|catch|continue|break|new|typeof|true|false|null|undefined)\b|\b(?:Math|JSON|Boolean|Number|String|console)\b|-?\d+(?:\.\d+)?|[{}[\]().,:;+\-*/=<>!&|?]+)/g;
+
+  function highlightJs(text) {
+    let out = '';
+    let last = 0;
+    let m;
+    JS_TOKEN_RE.lastIndex = 0;
+    while ((m = JS_TOKEN_RE.exec(text)) !== null) {
+      out += escapeHtml(text.slice(last, m.index));
+      const tok = m[0];
+      if (tok.startsWith('//')) {
+        out += `<span class="tok-comment">${escapeHtml(tok)}</span>`;
+      } else if (tok.startsWith('/*')) {
+        out += tok.split('\n').map((l) => `<span class="tok-comment">${escapeHtml(l)}</span>`).join('\n');
+      } else if (tok[0] === '"' || tok[0] === "'" || tok[0] === '`') {
+        out += tok.split('\n').map((l) => `<span class="tok-str">${escapeHtml(l)}</span>`).join('\n');
+      } else if (/^-?\d/.test(tok)) {
+        out += `<span class="tok-num">${tok}</span>`;
+      } else if (/^(?:true|false|null|undefined|Math|JSON|Boolean|Number|String|console)$/.test(tok)) {
+        out += `<span class="tok-bool">${tok}</span>`;
+      } else if (/^[A-Za-z]/.test(tok)) {
+        out += `<span class="tok-kw">${tok}</span>`;
+      } else {
+        out += `<span class="tok-punct">${escapeHtml(tok)}</span>`;
+      }
+      last = m.index + tok.length;
+    }
+    out += escapeHtml(text.slice(last));
+    return out;
+  }
+
   function highlightLine(path, line) {
     if (/\.json$/i.test(path)) return highlightJson(line);
     if (/\.lang$/i.test(path)) return highlightLangLine(line);
+    if (/\.js$/i.test(path)) return highlightJs(line);
     return escapeHtml(line);
   }
 
   function highlightWhole(path, text) {
     if (/\.json$/i.test(path)) return highlightJson(text);
     if (/\.lang$/i.test(path)) return text.split('\n').map(highlightLangLine).join('\n');
+    if (/\.js$/i.test(path)) return highlightJs(text);
     return escapeHtml(text);
   }
 
@@ -456,11 +578,14 @@
     const lootRelPath = lootCustomized ? existingTable : `loot_tables/entities/${safeName}.json`;
     const lootFullPath = bpPrefix + lootRelPath;
 
+    const scriptPath = bpPrefix + 'scripts/main.js';
+
     return {
       bpRoot, rpRoot, bpManifestPath, rpManifestPath,
       behaviorPath, clientEntityPath, geoPath, texturePath,
       enLangPath, jaLangPath, languagesJsonPath,
       lootRelPath, lootFullPath, lootCustomized,
+      scriptPath,
       entityId, entityShortName: safeName,
       detectedMobType: detectMobType(behaviorObj)
     };
@@ -525,6 +650,14 @@
     state.backupFleeSun = null;
     state.backupDrownedCompSensor = null;
     state.backupDrownedGroupSensor = null;
+    state.backupBoss = null;
+    state.backupLeap = null;
+    state.scriptManaged = false;
+    state.scriptModUuid = '';
+    state.scriptServerDepVer = DEFAULT_SERVER_DEP_VERSION;
+    state.scriptManifestAdded = false;
+    state.origMinEngineVersion = null;
+    state.scriptConfig = null;
 
     Object.assign(state, meta);
 
@@ -548,6 +681,27 @@
     }
 
     state.lootRows = loadInitialLootRows();
+
+    // Script API 状態復元
+    try {
+      const bpM = getJson(state.bpManifestPath);
+      if (bpM && bpM.header && Array.isArray(bpM.header.min_engine_version)) {
+        state.origMinEngineVersion = cloneJson(bpM.header.min_engine_version);
+      }
+      const sm = (bpM.modules || []).find((m) => m.type === 'script');
+      if (sm && sm.uuid) state.scriptModUuid = sm.uuid;
+      const sd = (bpM.dependencies || []).find((d) => d.module_name === '@minecraft/server');
+      if (sd && sd.version) state.scriptServerDepVer = sd.version;
+    } catch (_) {}
+
+    if (state.scriptPath && state.vfs.has(state.scriptPath)) {
+      const parsed = parseScriptConfig(getText(state.scriptPath), state.mobType, state.entityId);
+      state.scriptManaged = parsed.managed;
+      state.scriptConfig = parsed.config;
+    } else {
+      state.scriptManaged = false;
+      state.scriptConfig = defaultScriptConfig(state.mobType, state.entityId);
+    }
 
     state.loaded = true;
     $('welcomeScreen').classList.add('hidden');
@@ -660,6 +814,7 @@
   function fileIconInfo(name) {
     if (/\.json$/i.test(name)) return { cls: 'json', txt: '{}' };
     if (/\.lang$/i.test(name)) return { cls: 'lang', txt: 'Aa' };
+    if (/\.js$/i.test(name)) return { cls: 'js', txt: 'JS' };
     if (/\.png$/i.test(name)) return { cls: 'png', txt: 'IM' };
     return { cls: 'other', txt: '·' };
   }
@@ -777,8 +932,12 @@
       $('breadcrumbBar').textContent = 'ファイルを選択してください';
       $('codeViewWrap').classList.remove('hidden');
       $('imageViewWrap').classList.add('hidden');
+      $('editorEditWrap').classList.add('hidden');
+      $('editorReadonly').classList.remove('hidden');
       $('editorReadonly').innerHTML = '';
       $('editorGutter').innerHTML = '';
+      $('editorTextarea').value = '';
+      $('editorHighlightLayer').innerHTML = '';
       updateEditModeUI();
       return;
     }
@@ -834,10 +993,12 @@
       $('editorEditWrap').classList.add('hidden');
       const ro = $('editorReadonly');
       ro.classList.remove('hidden');
+      const highlightedLines = /\.js$/i.test(path) ? highlightJs(text).split('\n') : null;
       ro.innerHTML = lines.map((line, idx) => {
         const ln = idx + 1;
         const glow = glowSet.has(ln) ? ' line-glow' : '';
-        return `<div class="code-line${glow}" data-line="${ln}">${highlightLine(path, line)}</div>`;
+        const body = highlightedLines ? (highlightedLines[idx] ?? '') : highlightLine(path, line);
+        return `<div class="code-line${glow}" data-line="${ln}">${body}</div>`;
       }).join('');
 
       if (autoScroll && glowSet.size > 0) {
@@ -901,6 +1062,17 @@
     } else if (/\.lang$/i.test(path)) {
       const inp = $('pName');
       if (inp && document.activeElement !== inp) inp.value = getCurrentMobName();
+    } else if (path === state.scriptPath) {
+      const parsed = parseScriptConfig(text, state.mobType, state.entityId);
+      if (parsed.managed) {
+        const prevEnabled = isAnyScriptFeatureEnabled();
+        const prevJson = JSON.stringify(state.scriptConfig);
+        const nextJson = JSON.stringify(parsed.config);
+        state.scriptManaged = true;
+        state.scriptConfig = parsed.config;
+        if (prevEnabled !== isAnyScriptFeatureEnabled()) syncScriptManifest();
+        if (prevJson !== nextJson && state.jsonErrors.size === 0) renderParameterPanel();
+      }
     }
 
     renderTabs();
@@ -925,7 +1097,7 @@
     const p = state.activePath || '';
     $('statusFileType').textContent = /\.json$/i.test(p)
       ? 'JSON'
-      : (/\.lang$/i.test(p) ? 'LANG' : (/\.png$/i.test(p) ? 'PNG' : '-'));
+      : (/\.lang$/i.test(p) ? 'LANG' : (/\.js$/i.test(p) ? 'JS' : (/\.png$/i.test(p) ? 'PNG' : '-')));
 
     bar.classList.toggle('mode-error', errCount > 0);
     bar.classList.toggle('mode-edit', errCount === 0 && state.editMode);
@@ -1053,9 +1225,7 @@
       };
       comp.entity_types = Array.isArray(comp.entity_types) ? comp.entity_types : [];
       if (extractTargetFamilies(ent).includes(clean)) return;
-      const dist = comp.entity_types[0] && comp.entity_types[0].max_dist
-        ? comp.entity_types[0].max_dist
-        : (state.mobType === 'zombie' ? 35 : 16);
+      const dist = getFollowRange(ent);
       comp.entity_types.push({
         filters: { test: 'is_family', subject: 'other', value: clean },
         max_dist: dist
@@ -1179,6 +1349,320 @@
     return hasStart(cs) || hasStart(gs);
   }
 
+  function getFollowRange(ent) {
+    const fr = ent.components && ent.components['minecraft:follow_range'];
+    if (fr && typeof fr.value === 'number') return fr.value;
+    const nat = ent.components && ent.components['minecraft:behavior.nearest_attackable_target'];
+    if (nat && Array.isArray(nat.entity_types)) {
+      const first = nat.entity_types.find((t) => t && typeof t.max_dist === 'number');
+      if (first) return first.max_dist;
+    }
+    if (nat && typeof nat.within_radius === 'number') return nat.within_radius;
+    return state.mobType === 'zombie' ? 35 : 16;
+  }
+
+  function setFollowRange(dist) {
+    const val = Math.max(1, Math.floor(Number(dist) || 1));
+    mutateBehavior((ent) => {
+      ent.components['minecraft:follow_range'] = { value: val, max: val };
+      const nat = ent.components['minecraft:behavior.nearest_attackable_target'];
+      if (nat) {
+        if (nat.within_radius !== undefined) nat.within_radius = val;
+        if (Array.isArray(nat.entity_types)) {
+          nat.entity_types.forEach((et) => { if (et && typeof et === 'object') et.max_dist = val; });
+        }
+      }
+    });
+  }
+
+  function updateBossBar({ enabled, name, hudRange, darkenSky }) {
+    mutateBehavior((ent) => {
+      if (!enabled) {
+        if (ent.components['minecraft:boss']) state.backupBoss = cloneJson(ent.components['minecraft:boss']);
+        delete ent.components['minecraft:boss'];
+        return;
+      }
+      const prev = ent.components['minecraft:boss'] || state.backupBoss || {};
+      ent.components['minecraft:boss'] = {
+        name: String(name !== undefined ? name : (prev.name || getCurrentMobName() || state.entityShortName)),
+        hud_range: Math.max(1, Math.floor(safeNum(hudRange !== undefined ? hudRange : prev.hud_range, 55))),
+        should_darken_sky: darkenSky !== undefined ? Boolean(darkenSky) : Boolean(prev.should_darken_sky)
+      };
+    });
+  }
+
+  function updateLeap({ enabled, yd, mustBeOnGround }) {
+    mutateBehavior((ent) => {
+      if (!enabled) {
+        if (ent.components['minecraft:behavior.leap_at_target']) {
+          state.backupLeap = cloneJson(ent.components['minecraft:behavior.leap_at_target']);
+        }
+        delete ent.components['minecraft:behavior.leap_at_target'];
+        return;
+      }
+      const def = state.mobType === 'zombie' ? DEFAULT_LEAP_ZOMBIE : DEFAULT_LEAP_SKELETON;
+      const prev = ent.components['minecraft:behavior.leap_at_target'] || state.backupLeap || {};
+      ent.components['minecraft:behavior.leap_at_target'] = {
+        priority: typeof prev.priority === 'number' ? prev.priority : def.priority,
+        yd: Math.max(0.1, safeNum(yd !== undefined ? yd : prev.yd, def.yd)),
+        must_be_on_ground: mustBeOnGround !== undefined ? Boolean(mustBeOnGround) : (prev.must_be_on_ground ?? def.must_be_on_ground)
+      };
+    });
+  }
+
+  function updateBurstAndInterval({ minInterval, maxInterval, burstShots, burstInterval }) {
+    mutateSkeletonRanged((ra) => {
+      const mn = Math.max(0, safeNum(minInterval, 1));
+      const mx = Math.max(mn, safeNum(maxInterval, Math.max(mn, 3)));
+      delete ra.attack_interval;
+      ra.attack_interval_min = mn;
+      ra.attack_interval_max = mx;
+
+      const shots = Math.max(1, Math.floor(Number(burstShots) || 1));
+      if (shots > 1) {
+        ra.burst_shots = shots;
+        ra.burst_interval = Math.max(0.05, Number(burstInterval) || 0.2);
+      } else {
+        delete ra.burst_shots;
+        delete ra.burst_interval;
+      }
+    });
+  }
+
+  function parseScriptConfig(jsText, mobType, entityId) {
+    if (!jsText) return { managed: false, config: defaultScriptConfig(mobType, entityId) };
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const markerRe = new RegExp(
+      `${esc(SCRIPT_CONFIG_START)}\\s*\\r?\\n\\s*const\\s+CONFIG\\s*=\\s*(\\{[\\s\\S]*?\\})\\s*;\\s*\\r?\\n\\s*${esc(SCRIPT_CONFIG_END)}`
+    );
+    const m = markerRe.exec(jsText);
+    if (!m) return { managed: false, config: defaultScriptConfig(mobType, entityId) };
+    try {
+      const parsed = JSON.parse(m[1]);
+      const def = defaultScriptConfig(mobType, entityId);
+      return {
+        managed: true,
+        config: {
+          entityId: String(parsed.entityId || entityId || ''),
+          aura: {
+            enabled: Boolean(parsed.aura && parsed.aura.enabled),
+            particleId: String((parsed.aura && parsed.aura.particleId) || def.aura.particleId),
+            intervalTicks: Math.max(1, Math.floor(safeNum(parsed.aura && parsed.aura.intervalTicks, def.aura.intervalTicks))),
+            count: Math.max(1, Math.floor(safeNum(parsed.aura && parsed.aura.count, def.aura.count))),
+            radius: Math.max(0, safeNum(parsed.aura && parsed.aura.radius, def.aura.radius))
+          },
+          minions: {
+            enabled: Boolean(parsed.minions && parsed.minions.enabled),
+            thresholdPercent: Math.max(1, Math.min(99, Math.floor(safeNum(parsed.minions && parsed.minions.thresholdPercent, def.minions.thresholdPercent)))),
+            spawnCount: Math.max(1, Math.floor(safeNum(parsed.minions && parsed.minions.spawnCount, def.minions.spawnCount))),
+            entityId: String((parsed.minions && parsed.minions.entityId) || def.minions.entityId),
+            killWithBoss: parsed.minions && parsed.minions.killWithBoss !== undefined ? Boolean(parsed.minions.killWithBoss) : true
+          }
+        }
+      };
+    } catch (_) {
+      return { managed: false, config: defaultScriptConfig(mobType, entityId) };
+    }
+  }
+
+  function isAnyScriptFeatureEnabled() {
+    return Boolean(state.scriptConfig && (state.scriptConfig.aura.enabled || state.scriptConfig.minions.enabled));
+  }
+
+  function generateMainJs(cfg) {
+    const safeCfg = cloneJson(cfg);
+    safeCfg.entityId = state.entityId || safeCfg.entityId;
+    return `import { world, system } from "@minecraft/server";
+
+${SCRIPT_CONFIG_START}
+const CONFIG = ${JSON.stringify(safeCfg, null, 2)};
+${SCRIPT_CONFIG_END}
+
+const DIMENSIONS = ["overworld", "nether", "the_end"];
+const TAG_SUMMONED = "addon_summoned_minions";
+const TAG_MINION = "addon_minion";
+const TAG_BOSS_PREFIX = "addon_boss:";
+
+function isEntityValid(entity) {
+  if (!entity) return false;
+  return typeof entity.isValid === "function" ? entity.isValid() : Boolean(entity.isValid);
+}
+
+// 1. オーラパーティクル
+if (CONFIG.aura.enabled && CONFIG.aura.particleId) {
+  const interval = Math.max(1, Math.floor(CONFIG.aura.intervalTicks));
+  const count = Math.max(1, Math.floor(CONFIG.aura.count));
+  const radius = Math.max(0, Number(CONFIG.aura.radius));
+
+  system.runInterval(() => {
+    for (const dimId of DIMENSIONS) {
+      let dim;
+      try {
+        dim = world.getDimension(dimId);
+      } catch {
+        continue;
+      }
+      let entities = [];
+      try {
+        entities = dim.getEntities({ type: CONFIG.entityId });
+      } catch {
+        continue;
+      }
+      for (const entity of entities) {
+        if (!isEntityValid(entity)) continue;
+        const base = entity.location;
+        for (let i = 0; i < count; i++) {
+          const angle = Math.random() * Math.PI * 2;
+          const r = Math.random() * radius;
+          const loc = {
+            x: base.x + Math.cos(angle) * r,
+            y: base.y + 0.2 + Math.random() * 1.6,
+            z: base.z + Math.sin(angle) * r
+          };
+          try {
+            dim.spawnParticle(CONFIG.aura.particleId, loc);
+          } catch {}
+        }
+      }
+    }
+  }, interval);
+}
+
+// 2. 体力低下時に手下を召喚
+if (CONFIG.minions.enabled && CONFIG.minions.spawnCount > 0) {
+  const ratioLimit = Math.max(0.01, Math.min(0.99, CONFIG.minions.thresholdPercent / 100));
+
+  world.afterEvents.entityHurt.subscribe((ev) => {
+    const boss = ev.hurtEntity;
+    if (!boss || boss.typeId !== CONFIG.entityId || !isEntityValid(boss)) return;
+    if (boss.hasTag(TAG_MINION) || boss.hasTag(TAG_SUMMONED)) return;
+
+    const hp = boss.getComponent("minecraft:health");
+    if (!hp) return;
+    const maxHp = typeof hp.effectiveMax === "number" ? hp.effectiveMax : hp.defaultValue;
+    if (!maxHp || maxHp <= 0) return;
+    if (hp.currentValue <= 0) return; // 一撃死では召喚しない
+    if (hp.currentValue / maxHp > ratioLimit) return;
+
+    boss.addTag(TAG_SUMMONED);
+    const dim = boss.dimension;
+    const base = boss.location;
+    const spawnCount = Math.max(1, Math.floor(CONFIG.minions.spawnCount));
+    const bossTag = TAG_BOSS_PREFIX + boss.id;
+
+    for (let i = 0; i < spawnCount; i++) {
+      const angle = (Math.PI * 2 * i) / spawnCount;
+      const loc = {
+        x: base.x + Math.cos(angle) * 1.6,
+        y: base.y + 0.2,
+        z: base.z + Math.sin(angle) * 1.6
+      };
+      try {
+        const minion = dim.spawnEntity(CONFIG.minions.entityId, loc);
+        minion.addTag(TAG_MINION);
+        minion.addTag(bossTag);
+      } catch {}
+    }
+  });
+
+  // 3. 本体を倒すと手下もまとめて倒れる（deadEntity.hasTag は呼ばない）
+  if (CONFIG.minions.killWithBoss) {
+    world.afterEvents.entityDie.subscribe((ev) => {
+      const deadEntity = ev.deadEntity;
+      if (!deadEntity || deadEntity.typeId !== CONFIG.entityId) return;
+
+      const bossTag = TAG_BOSS_PREFIX + deadEntity.id;
+      for (const dimId of DIMENSIONS) {
+        let dim;
+        try {
+          dim = world.getDimension(dimId);
+        } catch {
+          continue;
+        }
+        let minions = [];
+        try {
+          minions = dim.getEntities({ tags: [bossTag] });
+        } catch {
+          continue;
+        }
+        for (const minion of minions) {
+          try {
+            if (isEntityValid(minion)) minion.kill();
+          } catch {}
+        }
+      }
+    });
+  }
+}
+`;
+  }
+
+  function syncScriptManifest() {
+    if (state.jsonErrors.size > 0) return;
+    const bp = getJson(state.bpManifestPath);
+    const enabled = isAnyScriptFeatureEnabled();
+    bp.header = bp.header || {};
+    const bpVer = Array.isArray(bp.header.version) ? bp.header.version : [1, 0, 0];
+    bp.modules = Array.isArray(bp.modules) ? bp.modules : [];
+    bp.dependencies = Array.isArray(bp.dependencies) ? bp.dependencies : [];
+
+    let changed = false;
+    if (enabled) {
+      if (!Array.isArray(bp.header.min_engine_version) || compareVersion(bp.header.min_engine_version, MIN_SCRIPT_ENGINE_VERSION) < 0) {
+        bp.header.min_engine_version = cloneJson(MIN_SCRIPT_ENGINE_VERSION);
+        changed = true;
+      }
+      let scriptMod = bp.modules.find((m) => m.type === 'script' && m.entry === 'scripts/main.js');
+      if (!scriptMod) {
+        if (!state.scriptModUuid) state.scriptModUuid = ZipIO.uuidv4();
+        scriptMod = {
+          description: 'Script API',
+          language: 'javascript',
+          type: 'script',
+          uuid: state.scriptModUuid,
+          version: cloneJson(bpVer),
+          entry: 'scripts/main.js'
+        };
+        bp.modules.push(scriptMod);
+        state.scriptManifestAdded = true;
+        changed = true;
+      } else {
+        state.scriptModUuid = scriptMod.uuid || state.scriptModUuid || ZipIO.uuidv4();
+        scriptMod.uuid = state.scriptModUuid;
+      }
+      const serverDep = bp.dependencies.find((d) => d.module_name === '@minecraft/server');
+      if (!serverDep) {
+        bp.dependencies.push({
+          module_name: '@minecraft/server',
+          version: state.scriptServerDepVer || DEFAULT_SERVER_DEP_VERSION
+        });
+        changed = true;
+      } else if (serverDep.version) {
+        state.scriptServerDepVer = serverDep.version;
+      }
+    } else if (state.scriptManifestAdded && state.scriptManaged) {
+      bp.modules = bp.modules.filter((m) => !(m.type === 'script' && m.entry === 'scripts/main.js'));
+      bp.dependencies = bp.dependencies.filter((d) => d.module_name !== '@minecraft/server');
+      if (state.origMinEngineVersion) bp.header.min_engine_version = cloneJson(state.origMinEngineVersion);
+      state.scriptManifestAdded = false;
+      changed = true;
+    }
+
+    if (changed) {
+      setFileText(state.bpManifestPath, formatJson(bp), { focusTab: false });
+    }
+  }
+
+  function updateScriptFiles(opts = {}) {
+    if (state.jsonErrors.size > 0) return;
+    const { focusTab = true } = opts;
+    if (!isAnyScriptFeatureEnabled() && !state.vfs.has(state.scriptPath)) return;
+    state.scriptConfig.entityId = state.entityId;
+    state.scriptManaged = true;
+    setFileText(state.scriptPath, generateMainJs(state.scriptConfig), { focusTab, isNewIfMissing: true });
+    syncScriptManifest();
+  }
+
   function renderParameterPanel() {
     const root = $('paramContent');
     if (!state.loaded) {
@@ -1217,10 +1701,39 @@
     const zDrowned = isDrownedEnabled(ent);
 
     const sSpd = comps['minecraft:movement'] ? comps['minecraft:movement'].value : 0.25;
+    const followRange = getFollowRange(ent);
+    const bossComp = comps['minecraft:boss'];
+    const bossOn = Boolean(bossComp);
+    const bossName = (bossComp && bossComp.name !== undefined)
+      ? bossComp.name
+      : ((state.backupBoss && state.backupBoss.name) || mobName || state.entityShortName);
+    const bossRange = (bossComp && bossComp.hud_range !== undefined)
+      ? bossComp.hud_range
+      : ((state.backupBoss && state.backupBoss.hud_range) ?? 55);
+    const bossDarken = Boolean(bossComp ? bossComp.should_darken_sky : (state.backupBoss && state.backupBoss.should_darken_sky));
+
+    const leapComp = comps['minecraft:behavior.leap_at_target'];
+    const leapOn = Boolean(leapComp);
+    const leapDef = isZombie ? DEFAULT_LEAP_ZOMBIE : DEFAULT_LEAP_SKELETON;
+    const leapYd = (leapComp && leapComp.yd !== undefined)
+      ? leapComp.yd
+      : ((state.backupLeap && state.backupLeap.yd) ?? leapDef.yd);
+    const leapGround = leapComp
+      ? (leapComp.must_be_on_ground ?? true)
+      : ((state.backupLeap && state.backupLeap.must_be_on_ground) ?? true);
+
     const sRanged = comps['minecraft:behavior.ranged_attack'] || {};
-    const sIntMin = sRanged.attack_interval_min ?? 1;
-    const sIntMax = sRanged.attack_interval_max ?? 3;
+    const sIntMin = sRanged.attack_interval_min ?? sRanged.attack_interval ?? 1;
+    const sIntMax = sRanged.attack_interval_max ?? sRanged.attack_interval ?? sIntMin;
+    const sBurstShots = Math.max(1, Math.floor(safeNum(sRanged.burst_shots, 1)));
+    const sBurstInterval = Math.max(0.05, safeNum(sRanged.burst_interval, 0.2));
     const sDist = sRanged.attack_radius ?? 15;
+
+    const sc = state.scriptConfig || defaultScriptConfig(state.mobType, state.entityId);
+    const auraKnown = PARTICLE_PRESETS.some((p) => p.id === sc.aura.particleId);
+    const auraSec = Math.round((sc.aura.intervalTicks / 20) * 100) / 100;
+    const minionPresets = getMinionPresets(state.mobType, state.entityId);
+    const minionKnown = minionPresets.some((p) => p.id === sc.minions.entityId);
     const sProj = (comps['minecraft:shooter'] && comps['minecraft:shooter'].def) || 'minecraft:arrow';
     const isKnownProj = PROJECTILE_PRESETS.some((p) => p.id === sProj);
     const sMelee = (groups['minecraft:melee_attack'] && groups['minecraft:melee_attack']['minecraft:attack'])
@@ -1257,6 +1770,10 @@
           <div class="p-row">
             <label class="p-label" for="pScale">サイズ倍率 (大人)</label>
             <input type="number" class="vs-input p-num" id="pScale" min="0.1" step="0.1" value="${scaleVal}">
+          </div>
+          <div class="p-row">
+            <label class="p-label" for="pFollowRange">索敵距離 (ブロック)</label>
+            <input type="number" class="vs-input p-num" id="pFollowRange" min="1" step="1" value="${followRange}">
           </div>
         </div>
       </div>
@@ -1318,6 +1835,21 @@
               </div>
             </div>
             <div class="p-row">
+              <label class="p-label" for="pBurstShots">連射数 (1で通常)</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pBurstShots" min="1" max="30" step="1" value="${sBurstShots}">
+                <span class="p-unit">発</span>
+              </div>
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pBurstInterval">連射間隔 (秒)</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pBurstInterval" min="0.05" step="0.05" value="${sBurstInterval}" ${sBurstShots <= 1 ? 'disabled' : ''}>
+                <span class="p-unit">秒</span>
+              </div>
+            </div>
+            <div class="p-note">※「射撃間隔」は攻撃と攻撃の休み時間、「連射間隔」は連射中の弾と弾の間隔です。</div>
+            <div class="p-row">
               <label class="p-label" for="pShotDist">射撃距離</label>
               <input type="number" class="vs-input p-num" id="pShotDist" min="1" step="1" value="${sDist}">
             </div>
@@ -1343,6 +1875,128 @@
     }
 
     html += `
+      <div class="param-section">
+        <div class="param-section-head">戦闘・特殊行動</div>
+        <div class="param-section-body">
+          <div class="p-feature-head">
+            <span class="p-feature-title">ボスバー表示</span>
+            <label class="toggle-switch"><input type="checkbox" id="pBossOn" ${bossOn ? 'checked' : ''}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="p-sub-box ${bossOn ? '' : 'hidden'}" id="pBossBox">
+            <div class="p-row-col">
+              <label class="p-label" for="pBossName">ゲージ表示名</label>
+              <input type="text" class="vs-input p-text-wide" id="pBossName" value="${escapeHtml(bossName)}">
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pBossRange">表示距離 (ブロック)</label>
+              <input type="number" class="vs-input p-num" id="pBossRange" min="1" step="1" value="${bossRange}">
+            </div>
+            <div class="p-row">
+              <span class="p-label">空を暗くする</span>
+              <label class="toggle-switch"><input type="checkbox" id="pBossDarken" ${bossDarken ? 'checked' : ''}><span class="toggle-slider"></span></label>
+            </div>
+          </div>
+
+          <div class="p-divider"></div>
+
+          <div class="p-feature-head">
+            <span class="p-feature-title">飛びかかり</span>
+            <label class="toggle-switch"><input type="checkbox" id="pLeapOn" ${leapOn ? 'checked' : ''}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="p-sub-box ${leapOn ? '' : 'hidden'}" id="pLeapBox">
+            <div class="p-row">
+              <label class="p-label" for="pLeapYd">跳躍の高さ (yd)</label>
+              <input type="number" class="vs-input p-num" id="pLeapYd" min="0.1" step="0.1" value="${leapYd}">
+            </div>
+            <div class="p-row">
+              <span class="p-label">地面にいる時のみ</span>
+              <label class="toggle-switch"><input type="checkbox" id="pLeapGround" ${leapGround ? 'checked' : ''}><span class="toggle-slider"></span></label>
+            </div>
+            <div class="p-note">※${isZombie ? '近接攻撃 (priority 3) より前に割り込みます。' : '近距離 (約2〜4ブロック) で飛びかかります。'}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="param-section">
+        <div class="param-section-head param-section-head-flex">
+          <span>特殊演出・ギミック</span>
+          <span class="api-badge">Script API</span>
+        </div>
+        <div class="param-section-body">
+          <div class="p-feature-head">
+            <span class="p-feature-title">オーラパーティクル</span>
+            <label class="toggle-switch"><input type="checkbox" id="pAuraOn" ${sc.aura.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="p-sub-box ${sc.aura.enabled ? '' : 'hidden'}" id="pAuraBox">
+            <div class="p-row-col">
+              <label class="p-label" for="pAuraSelect">パーティクル種別</label>
+              <select class="vs-select" id="pAuraSelect">
+                ${PARTICLE_PRESETS.map((p) => `<option value="${p.id}" ${sc.aura.particleId === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+                <option value="__custom__" ${!auraKnown ? 'selected' : ''}>カスタム入力...</option>
+              </select>
+              <input type="text" class="vs-input p-text-wide mono ${auraKnown ? 'hidden' : ''}" id="pAuraCustom" value="${escapeHtml(sc.aura.particleId)}" placeholder="minecraft:basic_flame_particle">
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pAuraInterval">発生間隔 (tick)</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pAuraInterval" min="1" step="1" value="${sc.aura.intervalTicks}">
+                <span class="p-unit" id="pAuraSecLabel">${auraSec}秒</span>
+              </div>
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pAuraCount">1回の発生数</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pAuraCount" min="1" max="30" step="1" value="${sc.aura.count}">
+                <span class="p-unit">個</span>
+              </div>
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pAuraRadius">広がり半径</label>
+              <input type="number" class="vs-input p-num" id="pAuraRadius" min="0" step="0.1" value="${sc.aura.radius}">
+            </div>
+            <div class="p-note">※20 tick = 1秒です。</div>
+          </div>
+
+          <div class="p-divider"></div>
+
+          <div class="p-feature-head">
+            <span class="p-feature-title">HP低下時に手下召喚</span>
+            <label class="toggle-switch"><input type="checkbox" id="pMinionOn" ${sc.minions.enabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+          </div>
+          <div class="p-sub-box ${sc.minions.enabled ? '' : 'hidden'}" id="pMinionBox">
+            <div class="p-row">
+              <label class="p-label" for="pMinionHp">発動HP (%)</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pMinionHp" min="1" max="99" step="1" value="${sc.minions.thresholdPercent}">
+                <span class="p-unit">%</span>
+              </div>
+            </div>
+            <div class="p-row">
+              <label class="p-label" for="pMinionCount">召喚する数</label>
+              <div class="p-num-wrap">
+                <input type="number" class="vs-input p-num" id="pMinionCount" min="1" max="20" step="1" value="${sc.minions.spawnCount}">
+                <span class="p-unit">体</span>
+              </div>
+            </div>
+            <div class="p-row-col">
+              <label class="p-label" for="pMinionSelect">手下の種類</label>
+              <select class="vs-select" id="pMinionSelect">
+                ${minionPresets.map((p) => `<option value="${p.id}" ${sc.minions.entityId === p.id ? 'selected' : ''}>${escapeHtml(p.label)}</option>`).join('')}
+                <option value="__custom__" ${!minionKnown ? 'selected' : ''}>カスタム入力...</option>
+              </select>
+              <input type="text" class="vs-input p-text-wide mono ${minionKnown ? 'hidden' : ''}" id="pMinionCustom" value="${escapeHtml(sc.minions.entityId)}" placeholder="${isZombie ? 'minecraft:zombie' : 'minecraft:skeleton'}">
+            </div>
+            <div class="p-row">
+              <span class="p-label">本体を倒すとまとめて倒れる</span>
+              <label class="toggle-switch"><input type="checkbox" id="pMinionKill" ${sc.minions.killWithBoss ? 'checked' : ''}><span class="toggle-slider"></span></label>
+            </div>
+            <div class="p-note">※1体につき1回だけ召喚。手下は孫召喚しません。一撃死では発動しません。</div>
+          </div>
+
+          <div class="p-note">※ONにすると <code>scripts/main.js</code> を自動生成し、<code>manifest.json</code> に Script API 設定を追加します。</div>
+        </div>
+      </div>
+
       <div class="param-section">
         <div class="param-section-head">攻撃対象</div>
         <div class="param-section-body">
@@ -1602,27 +2256,45 @@
       });
     });
 
-    bindNum('pShotMin', (v, el) => {
-      const mn = Math.max(0, v);
-      el.value = mn;
+    const commitSkelBurst = () => {
+      const mnEl = $('pShotMin');
       const mxEl = $('pShotMax');
-      const mx = Math.max(mn, Number(mxEl ? mxEl.value : mn));
-      if (mxEl && Number(mxEl.value) < mn) mxEl.value = mx;
-      mutateSkeletonRanged((ra) => {
-        ra.attack_interval_min = mn;
-        ra.attack_interval_max = mx;
-      });
+      const shotsEl = $('pBurstShots');
+      const biEl = $('pBurstInterval');
+      const mn = Math.max(0, safeNum(mnEl ? mnEl.value : 1, 1));
+      const mx = Math.max(mn, safeNum(mxEl ? mxEl.value : mn, Math.max(mn, 3)));
+      const shots = Math.max(1, Math.floor(safeNum(shotsEl ? shotsEl.value : 1, 1)));
+      const bi = Math.max(0.05, safeNum(biEl ? biEl.value : 0.2, 0.2));
+      if (mnEl) mnEl.value = mn;
+      if (mxEl) mxEl.value = mx;
+      if (shotsEl) shotsEl.value = shots;
+      if (biEl) {
+        biEl.value = bi;
+        biEl.disabled = shots <= 1;
+      }
+      updateBurstAndInterval({ minInterval: mn, maxInterval: mx, burstShots: shots, burstInterval: bi });
+    };
+
+    bindNum('pShotMin', (v, el) => {
+      el.value = Math.max(0, v);
+      commitSkelBurst();
     });
 
     bindNum('pShotMax', (v, el) => {
       const mnEl = $('pShotMin');
       const mn = Math.max(0, Number(mnEl ? mnEl.value : 0));
-      const mx = Math.max(mn, v);
-      el.value = mx;
-      mutateSkeletonRanged((ra) => {
-        ra.attack_interval_min = mn;
-        ra.attack_interval_max = mx;
-      });
+      el.value = Math.max(mn, v);
+      commitSkelBurst();
+    });
+
+    bindNum('pBurstShots', (v, el) => {
+      el.value = Math.max(1, Math.min(30, Math.floor(v)));
+      commitSkelBurst();
+    });
+
+    bindNum('pBurstInterval', (v, el) => {
+      el.value = Math.max(0.05, v);
+      commitSkelBurst();
     });
 
     bindNum('pShotDist', (v, el) => {
@@ -1699,6 +2371,172 @@
       });
     }
 
+    // 索敵距離
+    bindNum('pFollowRange', (v, el) => {
+      const dist = Math.max(1, Math.floor(v));
+      el.value = dist;
+      setFollowRange(dist);
+    });
+
+    // ボスバー
+    const pBossOn = $('pBossOn');
+    if (pBossOn) {
+      pBossOn.addEventListener('change', () => {
+        updateBossBar({ enabled: pBossOn.checked });
+        renderParameterPanel();
+      });
+    }
+    const pBossName = $('pBossName');
+    if (pBossName) {
+      pBossName.addEventListener('change', () => {
+        updateBossBar({
+          enabled: true,
+          name: pBossName.value.trim() || getCurrentMobName() || state.entityShortName
+        });
+      });
+    }
+    bindNum('pBossRange', (v, el) => {
+      const r = Math.max(1, Math.floor(v));
+      el.value = r;
+      updateBossBar({ enabled: true, hudRange: r });
+    });
+    const pBossDarken = $('pBossDarken');
+    if (pBossDarken) {
+      pBossDarken.addEventListener('change', () => {
+        updateBossBar({ enabled: true, darkenSky: pBossDarken.checked });
+      });
+    }
+
+    // 飛びかかり
+    const pLeapOn = $('pLeapOn');
+    if (pLeapOn) {
+      pLeapOn.addEventListener('change', () => {
+        updateLeap({ enabled: pLeapOn.checked });
+        renderParameterPanel();
+      });
+    }
+    bindNum('pLeapYd', (v, el) => {
+      const yd = Math.max(0.1, v);
+      el.value = yd;
+      updateLeap({ enabled: true, yd });
+    });
+    const pLeapGround = $('pLeapGround');
+    if (pLeapGround) {
+      pLeapGround.addEventListener('change', () => {
+        updateLeap({ enabled: true, mustBeOnGround: pLeapGround.checked });
+      });
+    }
+
+    // Script API: オーラパーティクル
+    const ensureScriptCfg = () => {
+      if (!state.scriptConfig) state.scriptConfig = defaultScriptConfig(state.mobType, state.entityId);
+      return state.scriptConfig;
+    };
+
+    const pAuraOn = $('pAuraOn');
+    if (pAuraOn) {
+      pAuraOn.addEventListener('change', () => {
+        const sc = ensureScriptCfg();
+        sc.aura.enabled = pAuraOn.checked;
+        updateScriptFiles({ focusTab: pAuraOn.checked });
+        renderParameterPanel();
+      });
+    }
+    const pAuraSelect = $('pAuraSelect');
+    const pAuraCustom = $('pAuraCustom');
+    if (pAuraSelect && pAuraCustom) {
+      pAuraSelect.addEventListener('change', () => {
+        if (pAuraSelect.value === '__custom__') {
+          pAuraCustom.classList.remove('hidden');
+          pAuraCustom.focus();
+        } else {
+          pAuraCustom.classList.add('hidden');
+          pAuraCustom.value = pAuraSelect.value;
+          ensureScriptCfg().aura.particleId = pAuraSelect.value;
+          updateScriptFiles({ focusTab: true });
+        }
+      });
+      pAuraCustom.addEventListener('change', () => {
+        const val = pAuraCustom.value.trim();
+        if (val) {
+          ensureScriptCfg().aura.particleId = val;
+          updateScriptFiles({ focusTab: true });
+        }
+      });
+    }
+    bindNum('pAuraInterval', (v, el) => {
+      const ticks = Math.max(1, Math.floor(v));
+      el.value = ticks;
+      ensureScriptCfg().aura.intervalTicks = ticks;
+      const lbl = $('pAuraSecLabel');
+      if (lbl) lbl.textContent = `${Math.round((ticks / 20) * 100) / 100}秒`;
+      updateScriptFiles({ focusTab: true });
+    });
+    bindNum('pAuraCount', (v, el) => {
+      const cnt = Math.max(1, Math.min(30, Math.floor(v)));
+      el.value = cnt;
+      ensureScriptCfg().aura.count = cnt;
+      updateScriptFiles({ focusTab: true });
+    });
+    bindNum('pAuraRadius', (v, el) => {
+      const rad = Math.max(0, v);
+      el.value = rad;
+      ensureScriptCfg().aura.radius = rad;
+      updateScriptFiles({ focusTab: true });
+    });
+
+    // Script API: HP低下時に手下召喚
+    const pMinionOn = $('pMinionOn');
+    if (pMinionOn) {
+      pMinionOn.addEventListener('change', () => {
+        const sc = ensureScriptCfg();
+        sc.minions.enabled = pMinionOn.checked;
+        updateScriptFiles({ focusTab: pMinionOn.checked });
+        renderParameterPanel();
+      });
+    }
+    bindNum('pMinionHp', (v, el) => {
+      const pct = Math.max(1, Math.min(99, Math.floor(v)));
+      el.value = pct;
+      ensureScriptCfg().minions.thresholdPercent = pct;
+      updateScriptFiles({ focusTab: true });
+    });
+    bindNum('pMinionCount', (v, el) => {
+      const cnt = Math.max(1, Math.min(20, Math.floor(v)));
+      el.value = cnt;
+      ensureScriptCfg().minions.spawnCount = cnt;
+      updateScriptFiles({ focusTab: true });
+    });
+    const pMinionSelect = $('pMinionSelect');
+    const pMinionCustom = $('pMinionCustom');
+    if (pMinionSelect && pMinionCustom) {
+      pMinionSelect.addEventListener('change', () => {
+        if (pMinionSelect.value === '__custom__') {
+          pMinionCustom.classList.remove('hidden');
+          pMinionCustom.focus();
+        } else {
+          pMinionCustom.classList.add('hidden');
+          pMinionCustom.value = pMinionSelect.value;
+          ensureScriptCfg().minions.entityId = pMinionSelect.value;
+          updateScriptFiles({ focusTab: true });
+        }
+      });
+      pMinionCustom.addEventListener('change', () => {
+        const val = pMinionCustom.value.trim();
+        if (val) {
+          ensureScriptCfg().minions.entityId = val;
+          updateScriptFiles({ focusTab: true });
+        }
+      });
+    }
+    const pMinionKill = $('pMinionKill');
+    if (pMinionKill) {
+      pMinionKill.addEventListener('change', () => {
+        ensureScriptCfg().minions.killWithBoss = pMinionKill.checked;
+        updateScriptFiles({ focusTab: true });
+      });
+    }
+
     const btnAddLoot = $('btnAddLoot');
     if (btnAddLoot) {
       btnAddLoot.addEventListener('click', () => {
@@ -1734,299 +2572,8 @@
     $('expBpVer1').value = bpVer[1] ?? 0;
     $('expBpVer2').value = bpVer[2] ?? 0;
     $('expBpUuid').value = (bp.header && bp.header.uuid) || ZipIO.uuidv4();
-    $('expBpModUuid').value = (bp.modules && bp.modules[0] && bp.modules[0].uuid) || ZipIO.uuidv4();
+    const dataMod = (bp.modules || []).find((m) => m.type === 'data') || (bp.modules && bp.modules[0]);
+    $('expBpModUuid').value = (dataMod && dataMod.uuid) || ZipIO.uuidv4();
 
-    $('expRpName').value = (rp.header && rp.header.name) || '';
-    $('expRpDesc').value = (rp.header && rp.header.description) || '';
-    $('expRpVer0').value = rpVer[0] ?? 1;
-    $('expRpVer1').value = rpVer[1] ?? 0;
-    $('expRpVer2').value = rpVer[2] ?? 0;
-    $('expRpUuid').value = (rp.header && rp.header.uuid) || ZipIO.uuidv4();
-    $('expRpModUuid').value = (rp.modules && rp.modules[0] && rp.modules[0].uuid) || ZipIO.uuidv4();
-
-    const baseFile = ((bp.header && bp.header.name) || state.entityShortName || 'addon').replace(/[\\/:*?"<>|]/g, '_');
-    $('expFileName').value = `${baseFile}.mcaddon`;
-    $('exportError').classList.add('hidden');
-    $('exportModal').classList.remove('hidden');
-  }
-
-  function showExportError(msg) {
-    const el = $('exportError');
-    el.textContent = msg;
-    el.classList.remove('hidden');
-  }
-
-  function confirmExport() {
-    const bpName = $('expBpName').value.trim();
-    const rpName = $('expRpName').value.trim();
-    const bpUuid = $('expBpUuid').value.trim();
-    const bpModUuid = $('expBpModUuid').value.trim();
-    const rpUuid = $('expRpUuid').value.trim();
-    const rpModUuid = $('expRpModUuid').value.trim();
-
-    if (!bpName || !rpName) return showExportError('パック名を入力してください。');
-    for (const u of [bpUuid, bpModUuid, rpUuid, rpModUuid]) {
-      if (!UUID_RE.test(u)) return showExportError(`UUIDの形式が正しくありません: ${u}`);
-    }
-
-    const toInt = (id) => Math.max(0, Math.floor(Number($(id).value) || 0));
-    const bpVer = [toInt('expBpVer0'), toInt('expBpVer1'), toInt('expBpVer2')];
-    const rpVer = [toInt('expRpVer0'), toInt('expRpVer1'), toInt('expRpVer2')];
-
-    const bp = getJson(state.bpManifestPath);
-    const rp = getJson(state.rpManifestPath);
-
-    bp.header = bp.header || {};
-    bp.header.name = bpName;
-    bp.header.description = $('expBpDesc').value.trim();
-    bp.header.version = bpVer;
-    bp.header.uuid = bpUuid;
-    bp.modules = Array.isArray(bp.modules) && bp.modules.length ? bp.modules : [{ type: 'data' }];
-    bp.modules[0].uuid = bpModUuid;
-    bp.modules[0].version = bpVer;
-    bp.dependencies = [{ uuid: rpUuid, version: rpVer }];
-
-    rp.header = rp.header || {};
-    rp.header.name = rpName;
-    rp.header.description = $('expRpDesc').value.trim();
-    rp.header.version = rpVer;
-    rp.header.uuid = rpUuid;
-    rp.modules = Array.isArray(rp.modules) && rp.modules.length ? rp.modules : [{ type: 'resources' }];
-    rp.modules[0].uuid = rpModUuid;
-    rp.modules[0].version = rpVer;
-
-    setFileText(state.bpManifestPath, formatJson(bp), { focusTab: false });
-    setFileText(state.rpManifestPath, formatJson(rp), { focusTab: false });
-
-    const outMap = new Map();
-    for (const [path, entry] of state.vfs.entries()) {
-      outMap.set(path, entry.type === 'text' ? encoder.encode(entry.text) : entry.bytes);
-    }
-
-    let fileName = $('expFileName').value.trim() || `${bpName}.mcaddon`;
-    if (!/\.(mcaddon|zip)$/i.test(fileName)) fileName += '.mcaddon';
-
-    const blob = ZipIO.writeZip(outMap);
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 3000);
-
-    $('exportModal').classList.add('hidden');
-  }
-
-  function initSplitters() {
-    const left = $('sidebarLeft');
-    const right = $('sidebarRight');
-    const panel3d = $('panel3D');
-
-    function attachV(splitter, target, isRight) {
-      let dragging = false, startX = 0, startW = 0;
-      splitter.addEventListener('pointerdown', (e) => {
-        dragging = true;
-        startX = e.clientX;
-        startW = target.getBoundingClientRect().width;
-        splitter.classList.add('dragging');
-        splitter.setPointerCapture(e.pointerId);
-      });
-      splitter.addEventListener('pointermove', (e) => {
-        if (!dragging) return;
-        const delta = isRight ? (startX - e.clientX) : (e.clientX - startX);
-        const min = isRight ? 260 : 145;
-        const max = isRight ? 500 : 380;
-        target.style.width = `${Math.max(min, Math.min(max, startW + delta))}px`;
-        if (viewer) viewer.resize();
-      });
-      const stop = () => { dragging = false; splitter.classList.remove('dragging'); };
-      splitter.addEventListener('pointerup', stop);
-      splitter.addEventListener('pointercancel', stop);
-    }
-
-    attachV($('splitterLeft'), left, false);
-    attachV($('splitterRight'), right, true);
-
-    const spBottom = $('splitterBottom');
-    let dragH = false, startY = 0, startH = 0;
-    spBottom.addEventListener('pointerdown', (e) => {
-      if (panel3d.classList.contains('collapsed')) return;
-      dragH = true;
-      startY = e.clientY;
-      startH = panel3d.getBoundingClientRect().height;
-      spBottom.classList.add('dragging');
-      spBottom.setPointerCapture(e.pointerId);
-    });
-    spBottom.addEventListener('pointermove', (e) => {
-      if (!dragH) return;
-      const maxH = $('centerArea').getBoundingClientRect().height * 0.7;
-      panel3d.style.height = `${Math.max(120, Math.min(maxH, startH + (startY - e.clientY)))}px`;
-      if (viewer) viewer.resize();
-    });
-    const stopH = () => { dragH = false; spBottom.classList.remove('dragging'); };
-    spBottom.addEventListener('pointerup', stopH);
-    spBottom.addEventListener('pointercancel', stopH);
-  }
-
-  function init() {
-    $('welcomeZombieIcon').src = window.MOB_ICONS.zombie;
-    $('welcomeSkeletonIcon').src = window.MOB_ICONS.skeleton;
-    $('pickZombieImg').src = window.MOB_ICONS.zombie;
-    $('pickSkeletonImg').src = window.MOB_ICONS.skeleton;
-
-    viewer = new BedrockViewer3D($('viewerCanvas'));
-    window.addEventListener('resize', () => viewer && viewer.resize());
-    if (typeof ResizeObserver === 'function') {
-      new ResizeObserver(() => viewer && viewer.resize()).observe($('viewerBody'));
-    }
-
-    const triggerFile = () => $('fileInput').click();
-    const triggerFolder = () => $('folderInput').click();
-
-    $('btnOpenFile').addEventListener('click', triggerFile);
-    $('welcomeOpenFile').addEventListener('click', triggerFile);
-    $('actOpen').addEventListener('click', triggerFile);
-    $('btnOpenFolder').addEventListener('click', triggerFolder);
-    $('welcomeOpenFolder').addEventListener('click', triggerFolder);
-
-    $('fileInput').addEventListener('change', async (e) => {
-      const f = e.target.files && e.target.files[0];
-      e.target.value = '';
-      if (!f) return;
-      try {
-        const entries = await ZipIO.readZip(await f.arrayBuffer());
-        await handleIncomingEntries(entries, f.name);
-      } catch (err) {
-        alert('読み込みエラー: ' + err.message);
-      }
-    });
-
-    $('folderInput').addEventListener('change', async (e) => {
-      const files = e.target.files;
-      if (!files || !files.length) return;
-      const firstRel = files[0].webkitRelativePath || '';
-      const label = firstRel.split('/')[0] || 'フォルダ';
-      try {
-        const entries = await ZipIO.readFileListAsEntries(files);
-        e.target.value = '';
-        await handleIncomingEntries(entries, label);
-      } catch (err) {
-        e.target.value = '';
-        alert('読み込みエラー: ' + err.message);
-      }
-    });
-
-    let dragDepth = 0;
-    window.addEventListener('dragenter', (e) => {
-      e.preventDefault();
-      dragDepth++;
-      $('dropOverlay').classList.remove('hidden');
-      $('welcomeDropZone').classList.add('drag-hover');
-    });
-    window.addEventListener('dragover', (e) => { e.preventDefault(); });
-    window.addEventListener('dragleave', () => {
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) {
-        $('dropOverlay').classList.add('hidden');
-        $('welcomeDropZone').classList.remove('drag-hover');
-      }
-    });
-    window.addEventListener('drop', async (e) => {
-      e.preventDefault();
-      dragDepth = 0;
-      $('dropOverlay').classList.add('hidden');
-      $('welcomeDropZone').classList.remove('drag-hover');
-      try {
-        const { entries, label } = await ZipIO.readDataTransfer(e.dataTransfer);
-        await handleIncomingEntries(entries, label);
-      } catch (err) {
-        alert('読み込みエラー: ' + err.message);
-      }
-    });
-
-    $('pickZombie').addEventListener('click', () => finalizeLoad('zombie'));
-    $('pickSkeleton').addEventListener('click', () => finalizeLoad('skeleton'));
-
-    $('btnToggleEdit').addEventListener('click', () => {
-      if (!state.activePath) return;
-      const entry = state.vfs.get(state.activePath);
-      if (!entry || entry.type !== 'text') return;
-      state.editMode = !state.editMode;
-      renderEditor();
-      if (state.editMode) $('editorTextarea').focus();
-    });
-
-    const ta = $('editorTextarea');
-    ta.addEventListener('input', handleManualInput);
-    ta.addEventListener('scroll', () => {
-      $('editorHighlightLayer').scrollTop = ta.scrollTop;
-      $('editorHighlightLayer').scrollLeft = ta.scrollLeft;
-      $('editorGutter').scrollTop = ta.scrollTop;
-    });
-    ta.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab') {
-        e.preventDefault();
-        const s = ta.selectionStart, end = ta.selectionEnd;
-        ta.value = ta.value.slice(0, s) + '  ' + ta.value.slice(end);
-        ta.selectionStart = ta.selectionEnd = s + 2;
-        handleManualInput();
-      }
-    });
-    $('editorScroll').addEventListener('scroll', () => {
-      if (!state.editMode) {
-        $('editorGutter').scrollTop = $('editorScroll').scrollTop;
-      }
-    });
-
-    document.querySelectorAll('.img-zoom-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.imgZoom = Number(btn.dataset.zoom) || 4;
-        applyImageZoom();
-      });
-    });
-
-    const toggle3D = () => {
-      const p = $('panel3D');
-      const collapsed = p.classList.toggle('collapsed');
-      $('btnToggle3D').textContent = collapsed ? '▶' : '▼';
-      if (!collapsed && viewer) setTimeout(() => viewer.resize(), 10);
-    };
-    $('btnToggle3D').addEventListener('click', toggle3D);
-    $('actToggle3D').addEventListener('click', toggle3D);
-
-    $('btnToggleDummy').addEventListener('click', () => {
-      const btn = $('btnToggleDummy');
-      const next = !viewer.showDummy;
-      viewer.setShowDummy(next);
-      btn.classList.toggle('active', next);
-      btn.textContent = next ? 'プレイヤー枠: ON' : 'プレイヤー枠: OFF';
-    });
-
-    $('btnResetView').addEventListener('click', () => viewer && viewer.resetView());
-
-    $('btnExport').addEventListener('click', openExportModal);
-    $('actExport').addEventListener('click', openExportModal);
-    $('btnExportCancel').addEventListener('click', () => $('exportModal').classList.add('hidden'));
-    $('btnExportConfirm').addEventListener('click', confirmExport);
-    $('btnRegenBpUuid').addEventListener('click', () => { $('expBpUuid').value = ZipIO.uuidv4(); });
-    $('btnRegenBpModUuid').addEventListener('click', () => { $('expBpModUuid').value = ZipIO.uuidv4(); });
-    $('btnRegenRpUuid').addEventListener('click', () => { $('expRpUuid').value = ZipIO.uuidv4(); });
-    $('btnRegenRpModUuid').addEventListener('click', () => { $('expRpModUuid').value = ZipIO.uuidv4(); });
-    $('btnRegenAllUuid').addEventListener('click', () => {
-      $('expBpUuid').value = ZipIO.uuidv4();
-      $('expBpModUuid').value = ZipIO.uuidv4();
-      $('expRpUuid').value = ZipIO.uuidv4();
-      $('expRpModUuid').value = ZipIO.uuidv4();
-    });
-    $('btnCopyNameBoth').addEventListener('click', () => {
-      const n = $('expBpName').value;
-      $('expRpName').value = n;
-    });
-
-    initSplitters();
-  }
-
-  document.addEventListener('DOMContentLoaded', init);
-})();
+    const scriptMod = (bp.modules || []).find((m) => m.type === 'script');
+    const serverDep = (bp.dependencies || []).find((d) => d.module_name === '@minecraft/server');
